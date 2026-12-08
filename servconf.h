@@ -337,6 +337,14 @@ SSHCONF_UNSUPPORTED_INT(gss_strict_acceptor, GSSAPIStrictAcceptorCheck, SSHCFG_G
 	SSHD_CONFIG_ENTRIES_BASE \
 	SSHD_CONFIG_ENTRIES_KRB5 \
 	SSHD_CONFIG_ENTRIES_GSS \
+	SSHD_CONFIG_ENTRIES_WINDOWS
+
+#ifdef WINDOWS
+#define SSHD_CONFIG_ENTRIES_WINDOWS \
+SSHCONF_STRING(default_shell, DefaultShell, SSHCFG_ALL, SSHCFG_COPY_MATCH)
+#else
+#define SSHD_CONFIG_ENTRIES_WINDOWS
+#endif
 
 /* Macros to declare ServerOptions member variables */
 #define SSHCONF_INT(var, conf, flags, ms, def, cp)	int var;

@@ -111,7 +111,9 @@ extern struct sshauthopt *auth_opts;
 int
 allowed_user(struct ssh *ssh, struct passwd * pw)
 {
+#ifndef WINDOWS
 	struct stat st;
+#endif
 	const char *hostname = NULL, *ipaddr = NULL;
 	int r;
 	u_int i;
@@ -126,6 +128,7 @@ allowed_user(struct ssh *ssh, struct passwd * pw)
 		return 0;
 	}
 
+#ifndef WINDOWS
 	/*
 	 * Deny if shell does not exist or is not executable unless we
 	 * are chrooting.
@@ -150,6 +153,7 @@ allowed_user(struct ssh *ssh, struct passwd * pw)
 		}
 		free(shell);
 	}
+#endif /* !WINDOWS: do_exec_windows() checks the post-auth shell selection */
 
 	if (options.num_deny_users > 0 || options.num_allow_users > 0 ||
 	    options.num_deny_groups > 0 || options.num_allow_groups > 0) {

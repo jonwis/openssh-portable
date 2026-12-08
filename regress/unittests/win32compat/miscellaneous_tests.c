@@ -4,6 +4,7 @@
 #include <misc_internal.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include <sddl.h>
 
 #include "../test_helper/test_helper.h"
 #include "tests.h"
@@ -151,6 +152,133 @@ test_statvfs()
 	ASSERT_INT_EQ(retValue, 0);
 	ASSERT_INT_NE(st.f_bavail, 0);
 
+	TEST_DONE();
+}
+
+static HKEY
+shell_test_key(HKEY root, const wchar_t *path)
+{
+	HKEY key = NULL;
+
+	ASSERT_INT_EQ(RegCreateKeyExW(root, path, 0, NULL,
+	    REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &key, NULL), ERROR_SUCCESS);
+	return key;
+}
+
+static void
+shell_test_string(HKEY key, const wchar_t *name, const wchar_t *value)
+{
+	ASSERT_INT_EQ(RegSetValueExW(key, name, 0, REG_SZ, (const BYTE *)value,
+	    (DWORD)((wcslen(value) + 1) * sizeof(*value))), ERROR_SUCCESS);
+}
+
+static void
+test_default_shell(void)
+{
+	extern char *shell_command_option, *shell_arguments;
+	extern BOOLEAN arg_escape;
+	HKEY fixture, machine, users, service, machine_shell, user_root, user_shell, service_shell;
+	wchar_t fixture_path[128], *sid_string = NULL;
+	char system_shell[MAX_PATH];
+	PSID sid;
+	struct passwd user = { 0 };
+	DWORD escape = 0;
+
+	TEST_START("default shell precedence and companion isolation");
+	ASSERT_PTR_NE(sid = get_sid(NULL), NULL);
+	ASSERT_PTR_NE(user.pw_name = get_username(sid), NULL);
+	ASSERT_INT_NE(ConvertSidToStringSidW(sid, &sid_string), 0);
+	user.pw_shell = dup_str("initial");
+	ASSERT_PTR_NE(user.pw_shell, NULL);
+	swprintf_s(fixture_path, _countof(fixture_path),
+	    L"Software\\OpenSSH-ShellTest-%lu-%lu", GetCurrentProcessId(), GetTickCount());
+	fixture = shell_test_key(HKEY_CURRENT_USER, fixture_path);
+	machine = shell_test_key(fixture, L"Machine");
+	users = shell_test_key(fixture, L"Users");
+	service = shell_test_key(fixture, L"Service");
+	machine_shell = shell_test_key(machine, SSH_REGISTRY_ROOT);
+	user_root = shell_test_key(users, sid_string);
+	user_shell = shell_test_key(user_root, SSH_REGISTRY_ROOT);
+	service_shell = shell_test_key(service, SSH_REGISTRY_ROOT);
+	shell_test_string(service_shell, L"DefaultShell", L"C:\\service.exe");
+	ASSERT_INT_EQ(RegOverridePredefKey(HKEY_LOCAL_MACHINE, machine), ERROR_SUCCESS);
+	ASSERT_INT_EQ(RegOverridePredefKey(HKEY_USERS, users), ERROR_SUCCESS);
+	ASSERT_INT_EQ(RegOverridePredefKey(HKEY_CURRENT_USER, service), ERROR_SUCCESS);
+
+	ASSERT_INT_NE(GetSystemDirectoryA(system_shell, sizeof(system_shell)), 0);
+	strcat_s(system_shell, sizeof(system_shell), "\\cmd.exe");
+	_strlwr_s(system_shell, sizeof(system_shell));
+	ASSERT_INT_EQ(w32_set_default_shell(&user, NULL), 0);
+	ASSERT_STRING_EQ(user.pw_shell, system_shell);
+
+	shell_test_string(machine_shell, L"DefaultShell", L"C:\\machine.exe");
+	shell_test_string(machine_shell, L"DefaultShellCommandOption", L"/machine");
+	shell_test_string(machine_shell, L"DefaultShellArguments", L"/interactive");
+	ASSERT_INT_EQ(RegSetValueExW(machine_shell, L"DefaultShellEscapeArguments",
+	    0, REG_DWORD, (const BYTE *)&escape, sizeof(escape)), ERROR_SUCCESS);
+	ASSERT_INT_EQ(w32_set_default_shell(&user, NULL), 0);
+	ASSERT_STRING_EQ(user.pw_shell, "c:\\machine.exe");
+	ASSERT_STRING_EQ(shell_command_option, "/machine");
+	ASSERT_STRING_EQ(shell_arguments, "/interactive");
+	ASSERT_INT_EQ(arg_escape, FALSE);
+
+	/* An unloaded/missing user hive is not the service's HKCU. */
+	ASSERT_INT_EQ(RegOverridePredefKey(HKEY_USERS, service), ERROR_SUCCESS);
+	ASSERT_INT_EQ(w32_set_default_shell(&user, NULL), 0);
+	ASSERT_STRING_EQ(user.pw_shell, "c:\\machine.exe");
+	ASSERT_INT_EQ(RegOverridePredefKey(HKEY_USERS, users), ERROR_SUCCESS);
+
+	shell_test_string(user_shell, L"DefaultShell", L"C:\\User Shell\\shell.exe");
+	ASSERT_INT_EQ(w32_set_default_shell(&user, NULL), 0);
+	ASSERT_STRING_EQ(user.pw_shell, "c:\\user shell\\shell.exe");
+	ASSERT_PTR_EQ(shell_command_option, NULL);
+	ASSERT_PTR_EQ(shell_arguments, NULL);
+	ASSERT_INT_EQ(arg_escape, TRUE);
+	shell_test_string(user_shell, L"DefaultShellCommandOption", L"-user");
+	shell_test_string(user_shell, L"DefaultShellArguments", L"-interactive");
+	ASSERT_INT_EQ(RegSetValueExW(user_shell, L"DefaultShellEscapeArguments",
+	    0, REG_DWORD, (const BYTE *)&escape, sizeof(escape)), ERROR_SUCCESS);
+	ASSERT_INT_EQ(w32_set_default_shell(&user, NULL), 0);
+	ASSERT_STRING_EQ(shell_command_option, "-user");
+	ASSERT_STRING_EQ(shell_arguments, "-interactive");
+	ASSERT_INT_EQ(arg_escape, FALSE);
+
+	ASSERT_INT_EQ(w32_set_default_shell(&user, "C:/Config Shell/shell.exe"), 0);
+	ASSERT_STRING_EQ(user.pw_shell, "c:\\config shell\\shell.exe");
+	ASSERT_PTR_EQ(shell_command_option, NULL);
+	ASSERT_PTR_EQ(shell_arguments, NULL);
+	ASSERT_INT_EQ(arg_escape, TRUE);
+
+	/* A malformed/empty user shell cannot hide the machine fallback. */
+	ASSERT_INT_EQ(RegSetValueExW(user_shell, L"DefaultShell",
+	    0, REG_DWORD, (const BYTE *)&escape, sizeof(escape)), ERROR_SUCCESS);
+	ASSERT_INT_EQ(w32_set_default_shell(&user, NULL), 0);
+	ASSERT_STRING_EQ(user.pw_shell, "c:\\machine.exe");
+	ASSERT_STRING_EQ(shell_command_option, "/machine");
+	shell_test_string(user_shell, L"DefaultShell", L"");
+	ASSERT_INT_EQ(RegDeleteValueW(machine_shell, L"DefaultShell"), ERROR_SUCCESS);
+	ASSERT_INT_EQ(w32_set_default_shell(&user, NULL), 0);
+	ASSERT_STRING_EQ(user.pw_shell, system_shell);
+	ASSERT_PTR_EQ(shell_command_option, NULL);
+	ASSERT_PTR_EQ(shell_arguments, NULL);
+	ASSERT_INT_EQ(arg_escape, TRUE);
+
+	ASSERT_INT_EQ(RegOverridePredefKey(HKEY_CURRENT_USER, NULL), ERROR_SUCCESS);
+	ASSERT_INT_EQ(RegOverridePredefKey(HKEY_USERS, NULL), ERROR_SUCCESS);
+	ASSERT_INT_EQ(RegOverridePredefKey(HKEY_LOCAL_MACHINE, NULL), ERROR_SUCCESS);
+	RegCloseKey(service_shell);
+	RegCloseKey(user_shell);
+	RegCloseKey(user_root);
+	RegCloseKey(machine_shell);
+	RegCloseKey(service);
+	RegCloseKey(users);
+	RegCloseKey(machine);
+	RegCloseKey(fixture);
+	ASSERT_INT_EQ(RegDeleteTreeW(HKEY_CURRENT_USER, fixture_path), ERROR_SUCCESS);
+	free(user.pw_name);
+	free(user.pw_shell);
+	LocalFree(sid_string);
+	free(sid);
 	TEST_DONE();
 }
 
@@ -427,6 +555,7 @@ miscellaneous_tests()
 	test_path_conversion_utilities();
 	test_sanitizedpath();
 	test_pw();
+	test_default_shell();
 	test_realpath();
 	test_statvfs();
 	test_chroot();

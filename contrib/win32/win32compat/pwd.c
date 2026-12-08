@@ -53,43 +53,81 @@ char* shell_command_option = NULL;
 char* shell_arguments = NULL;
 BOOLEAN arg_escape = TRUE;
 
+static int
+read_shell_string(HKEY key, const wchar_t *name, wchar_t *buf, DWORD bytes)
+{
+	LSTATUS status = RegGetValueW(key, NULL, name,
+	    RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+	    NULL, buf, &bytes);
+
+	if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND &&
+	    status != ERROR_PATH_NOT_FOUND)
+		error_f("RegGetValueW() failed for %ls: %ld", name, status);
+	return status == ERROR_SUCCESS && buf[0] != L'\0';
+}
+
+/* A registry shell and its companion options must come from the same key. */
+static HKEY
+open_shell_key(HKEY root, wchar_t *path, DWORD bytes)
+{
+	HKEY key = NULL;
+	LSTATUS status;
+
+	if (root == NULL)
+		return NULL;
+	status = RegOpenKeyExW(root, SSH_REGISTRY_ROOT, 0,
+	    KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+	if (status == ERROR_SUCCESS) {
+		if (read_shell_string(key, L"DefaultShell", path, bytes))
+			return key;
+		RegCloseKey(key);
+	} else if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
+		error_f("Cannot open %s\\SOFTWARE\\OpenSSH: %ld",
+		    root == HKEY_LOCAL_MACHINE ? "HKLM" : "user hive", status);
+	return NULL;
+}
+
 /* returns 0 on success, and -1 with errno set on failure */
 static int
-set_defaultshell()
+select_defaultshell(HKEY user_key, const char *configured_shell, char **shellpath)
 {
 	HKEY reg_key = 0;
-	int tmp_len, ret = -1;
-	REGSAM mask = STANDARD_RIGHTS_READ | KEY_QUERY_VALUE | KEY_WOW64_64KEY;
+	int ret = -1;
+	DWORD escape_option = 1, size = sizeof(escape_option);
+	LSTATUS status;
 	wchar_t path_buf[PATH_MAX], option_buf[PATH_MAX], arg_buf[PATH_MAX];
 	char *pw_shellpath_local = NULL, *command_option_local = NULL, *shell_arguments_local = NULL;
 
 	errno = 0;
 
-	/* if already set, return success */
-	if (pw_shellpath != NULL)
-		return 0;
-
 	path_buf[0] = L'\0';
 	option_buf[0] = L'\0';
 	arg_buf[0] = L'\0';
 
-	tmp_len = _countof(path_buf);
-	if ((RegOpenKeyExW(HKEY_LOCAL_MACHINE, SSH_REGISTRY_ROOT, 0, mask, &reg_key) == ERROR_SUCCESS) &&
-	    (RegQueryValueExW(reg_key, L"DefaultShell", 0, NULL, (LPBYTE)path_buf, &tmp_len) == ERROR_SUCCESS) &&
-	    (path_buf[0] != L'\0')) {
-		/* fetched default shell path from registry */
-		tmp_len = _countof(option_buf);
-		DWORD size = sizeof(DWORD);
-		DWORD escape_option = 1;
-		if (RegQueryValueExW(reg_key, L"DefaultShellCommandOption", 0, NULL, (LPBYTE)option_buf, &tmp_len) != ERROR_SUCCESS)
+	if (configured_shell != NULL) {
+		if ((pw_shellpath_local = _strdup(configured_shell)) == NULL)
+			goto cleanup;
+		goto selected;
+	}
+
+	if ((reg_key = open_shell_key(user_key, path_buf, sizeof(path_buf))) == NULL)
+		reg_key = open_shell_key(HKEY_LOCAL_MACHINE, path_buf, sizeof(path_buf));
+	if (reg_key != NULL) {
+		if (!read_shell_string(reg_key, L"DefaultShellCommandOption",
+		    option_buf, sizeof(option_buf)))
 			option_buf[0] = L'\0';
 
-		tmp_len = _countof(arg_buf);
-		if (RegQueryValueExW(reg_key, L"DefaultShellArguments", 0, NULL, (LPBYTE)arg_buf, &tmp_len) != ERROR_SUCCESS)
+		if (!read_shell_string(reg_key, L"DefaultShellArguments",
+		    arg_buf, sizeof(arg_buf)))
 			arg_buf[0] = L'\0';
 
-		if (RegQueryValueExW(reg_key, L"DefaultShellEscapeArguments", 0, NULL, (LPBYTE)&escape_option, &size) == ERROR_SUCCESS)
-			arg_escape = (escape_option != 0) ? TRUE : FALSE;
+		status = RegGetValueW(reg_key, NULL, L"DefaultShellEscapeArguments",
+		    RRF_RT_REG_DWORD, NULL, &escape_option, &size);
+		if (status != ERROR_SUCCESS) {
+			if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
+				error_f("Cannot read DefaultShellEscapeArguments: %ld", status);
+			escape_option = 1;
+		}
 	} else {
 		if (!GetSystemDirectoryW(path_buf, _countof(path_buf))) {
 			errno = GetLastError();
@@ -110,17 +148,23 @@ set_defaultshell()
 		if ((shell_arguments_local = utf16_to_utf8(arg_buf)) == NULL)
 			goto cleanup;
 
+selected:
 	convertToBackslash(pw_shellpath_local);
 	to_lower_case(pw_shellpath_local);
-	pw_shellpath = pw_shellpath_local;
+	*shellpath = pw_shellpath_local;
 	pw_shellpath_local = NULL;
+	free(shell_command_option);
+	free(shell_arguments);
 	shell_command_option = command_option_local;
 	shell_arguments = shell_arguments_local;
+	arg_escape = escape_option != 0;
 	command_option_local = NULL;
 	shell_arguments_local = NULL;
 
 	ret = 0;
 cleanup:
+	if (reg_key)
+		RegCloseKey(reg_key);
 	if (pw_shellpath_local)
 		free(pw_shellpath_local);
 
@@ -131,6 +175,72 @@ cleanup:
 		free(shell_arguments_local);
 
 	return ret;
+}
+
+/*
+ * Called only in the authenticated session process, after profile loading.
+ * Address the connecting user's hive by SID, never by the service's HKCU.
+ * Do not cache this selection: passwd lookups and other sessions may refer
+ * to different users.
+ */
+int
+w32_set_default_shell(struct passwd *user_pw, const char *configured_shell)
+{
+	BYTE sid[SECURITY_MAX_SID_SIZE];
+	DWORD sid_size = sizeof(sid);
+	wchar_t *name = NULL, *sid_string = NULL;
+	HKEY user_key = NULL;
+	LSTATUS status;
+	char *shell = NULL;
+	int ret = -1;
+
+	if (configured_shell == NULL) {
+		if ((name = utf8_to_utf16(user_pw->pw_name)) == NULL) {
+			error_f("Cannot convert user name %s: %s",
+			    user_pw->pw_name, strerror(errno));
+			goto cleanup;
+		}
+		if (lookup_sid(name, sid, &sid_size) == NULL)
+			error_f("Cannot resolve SID for user %s: %s; using machine shell",
+			    user_pw->pw_name, strerror(errno));
+		else if (!ConvertSidToStringSidW(sid, &sid_string))
+			error_f("Cannot convert SID for user %s: %lu; using machine shell",
+			    user_pw->pw_name, GetLastError());
+		else {
+			status = RegOpenKeyExW(HKEY_USERS, sid_string, 0,
+			    KEY_READ | KEY_WOW64_64KEY, &user_key);
+			if (status != ERROR_SUCCESS) {
+				user_key = NULL;
+				if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
+					error_f("Cannot open registry hive for user %s: %ld; using machine shell",
+					    user_pw->pw_name, status);
+			}
+		}
+	}
+	if (select_defaultshell(user_key, configured_shell, &shell) != 0) {
+		error_f("Cannot select shell for user %s: %s",
+		    user_pw->pw_name, strerror(errno));
+		goto cleanup;
+	}
+	free(user_pw->pw_shell);
+	user_pw->pw_shell = shell;
+	ret = 0;
+
+cleanup:
+	free(name);
+	if (sid_string)
+		LocalFree(sid_string);
+	if (user_key)
+		RegCloseKey(user_key);
+	return ret;
+}
+
+static int
+set_defaultshell(void)
+{
+	if (pw_shellpath != NULL)
+		return 0;
+	return select_defaultshell(NULL, NULL, &pw_shellpath);
 }
 
 

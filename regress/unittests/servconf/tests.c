@@ -77,6 +77,9 @@ set_test_options(ServerOptions *o)
 	set_string(&o->banner, NULL);
 	set_string(&o->adm_forced_command, "internal-sftp");
 	set_string(&o->chroot_directory, "");
+#ifdef WINDOWS
+	set_string(&o->default_shell, "C:/Program Files/PowerShell/7/pwsh.exe");
+#endif
 	set_string(&o->host_key_agent, NULL);
 	set_string(&o->authorized_keys_command, "/bin/echo");
 	set_string(&o->authorized_keys_command_user, "");
@@ -159,6 +162,9 @@ check_roundtrip(const ServerOptions *o)
 	ASSERT_PTR_EQ(out.banner, NULL);
 	ASSERT_STRING_EQ(out.adm_forced_command, "internal-sftp");
 	ASSERT_STRING_EQ(out.chroot_directory, "");
+#ifdef WINDOWS
+	ASSERT_STRING_EQ(out.default_shell, "C:/Program Files/PowerShell/7/pwsh.exe");
+#endif
 	ASSERT_PTR_EQ(out.host_key_agent, NULL);
 	ASSERT_STRING_EQ(out.authorized_keys_command, "/bin/echo");
 	ASSERT_STRING_EQ(out.authorized_keys_command_user, "");

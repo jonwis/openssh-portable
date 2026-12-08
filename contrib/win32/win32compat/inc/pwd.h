@@ -42,6 +42,8 @@ struct passwd *w32_getpwnam(const char *username);
 struct passwd *getpwent(void);
 void endpwent(void);
 char *get_username(const PSID sid);
+/* Replaces pw_shell in a caller-owned passwd copy after authentication. */
+int w32_set_default_shell(struct passwd *pw, const char *configured_shell);
 
 #define getpwuid w32_getpwuid
 #define getpwnam w32_getpwnam

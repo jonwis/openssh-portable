@@ -10,6 +10,46 @@ OpenSSH-Lib-Path            =  The directory path of the location to which libra
 LibreSSL-x86-Path           =  The directory path of LibreSSL statically compiled for x86 platform.
 LibreSSL-x64-Path           =  The directory path of LibreSSL statically compiled for x64 platform.
 
+Default shell configuration
+---------------------------
+
+Windows SSH sessions choose their shell in this order:
+
+1. DefaultShell in the active sshd_config, including matching Match blocks.
+2. DefaultShell in the connecting user's HKCU\SOFTWARE\OpenSSH registry key.
+3. DefaultShell in HKLM\SOFTWARE\OpenSSH (64-bit registry view).
+4. cmd.exe in the Windows system directory.
+
+DefaultShell is a Windows-only sshd_config directive. Specify the executable
+path only, with quotes around paths containing spaces. For example:
+
+    DefaultShell "C:/Program Files/PowerShell/7/pwsh.exe"
+    Match User example
+        DefaultShell C:/Windows/System32/cmd.exe
+
+The normal sshd_config rules apply: -f selects the configuration file, Include
+files participate, and the first value in matching Match blocks overrides the
+global value. Use sshd.exe -T -f <config> -C user=<user>,host=<host>,addr=<address>
+to inspect the effective configuration. An unset DefaultShell is omitted from
+this output because registry selection happens later, after authentication.
+
+The user registry is addressed by the connecting user's SID, after the user's
+profile has been loaded for the authenticated session. It is never the sshd
+service account's HKCU. An unavailable user hive or an absent, empty, malformed,
+or unreadable registry DefaultShell falls back to the next source. A configured
+but nonexistent executable fails to launch; it does not select a lower-priority
+shell. Unexpected identity-resolution and registry-access failures are logged
+before falling back. Registry string values must contain literal executable paths.
+
+DefaultShellCommandOption, DefaultShellArguments, and
+DefaultShellEscapeArguments are read only from the same registry key as the
+selected registry shell. They are not inherited from a lower-priority source.
+For a config-selected shell (or missing companion registry values), the existing
+shell-specific command option is inferred (/c for cmd.exe, -c otherwise),
+interactive shell arguments are unset, and argument escaping defaults to enabled
+for shells that support it. The existing special handling for known shells is
+unchanged. These companion settings remain registry-only.
+
 Prerequisites
 -------------
 

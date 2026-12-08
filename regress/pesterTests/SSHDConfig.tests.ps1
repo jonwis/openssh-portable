@@ -181,6 +181,51 @@ Match User matchuser
     DenyGroups denygroup1 denygr*p2 deny?rou?3
     AllowGroups allowgroup1 allowg*2 allowg?ou?3 Adm*
 #>
+     Context "DefaultShell configuration" {
+         BeforeAll {
+             $shellTestBin = Join-Path $opensshbinpath "sshd.exe"
+             $shellTestConfig = Join-Path $Global:OpenSSHTestInfo["ServiceConfigDir"] "sshd_config_defaultshell"
+             $shellTestInclude = Join-Path $Global:OpenSSHTestInfo["ServiceConfigDir"] "sshd_config_defaultshell_include"
+             $shellTestHostKeys = @(Get-Content $sshdconfig_ori | Where-Object { $_ -match '^\s*HostKey\s' })
+             $globalShell = "C:/Program Files/Global Shell/shell.exe"
+             $matchedShell = "C:/Matched/shell.exe"
+             @(
+                 "DefaultShell `"$globalShell`""
+                 "Match User shellmatch"
+                 "    DefaultShell $matchedShell"
+             ) | Set-Content $shellTestInclude
+             @($shellTestHostKeys) + "Include `"$shellTestInclude`"" | Set-Content $shellTestConfig
+         }
+
+         AfterAll {
+             Remove-Item $shellTestConfig, $shellTestInclude -Force -ErrorAction SilentlyContinue
+         }
+
+         It "uses a quoted global shell from Include in the active -f file" {
+             $result = & $shellTestBin -T -f $shellTestConfig -C "user=other,host=localhost,addr=127.0.0.1"
+             $LASTEXITCODE | Should Be 0
+             ($result | Where-Object { $_ -match '^DefaultShell\s' }) | Should Be "DefaultShell `"$globalShell`""
+         }
+
+         It "lets a matching user override the global shell" {
+             $result = & $shellTestBin -T -f $shellTestConfig -C "user=shellmatch,host=localhost,addr=127.0.0.1"
+             $LASTEXITCODE | Should Be 0
+             ($result | Where-Object { $_ -match '^DefaultShell\s' }) | Should Be "DefaultShell $matchedShell"
+         }
+
+         It "rejects a relative shell path" {
+             @($shellTestHostKeys) + "DefaultShell relative.exe" | Set-Content $shellTestConfig
+             & $shellTestBin -t -f $shellTestConfig 2>$null
+             $LASTEXITCODE | Should Not Be 0
+         }
+
+         It "rejects arguments appended to the shell path" {
+             @($shellTestHostKeys) + 'DefaultShell "C:/shell.exe" -extra' | Set-Content $shellTestConfig
+             & $shellTestBin -t -f $shellTestConfig 2>$null
+             $LASTEXITCODE | Should Not Be 0
+         }
+     }
+
      Context "Tests of AllowGroups, AllowUsers, DenyUsers, DenyGroups" {
         BeforeAll {            
             $password = "Bull_dog123456"

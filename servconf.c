@@ -1382,6 +1382,17 @@ process_server_config_line_depth(ServerOptions *options, char *line,
 		}
 		break;
 
+#ifdef WINDOWS
+	case sDefaultShell:
+		arg = argv_next(&ac, &av);
+		if (arg == NULL || *arg == '\0' || !path_absolute(arg))
+			fatal("%s line %d: DefaultShell requires an absolute path.",
+			    filename, linenum);
+		if (*activep && options->default_shell == NULL)
+			options->default_shell = xstrdup(arg);
+		break;
+#endif
+
 	case sModuliFile:
 		charptr = &options->moduli_file;
 		goto parse_filename;
@@ -4528,6 +4539,15 @@ dump_config(ServerOptions *o)
 	dump_cfg_fmtint(sRefuseConnection, o->refuse_connection);
 
 	/* string arguments */
+#ifdef WINDOWS
+	if (o->default_shell != NULL) {
+		char *shell_argv[] = { o->default_shell };
+		char *shell_arg = argv_assemble(1, shell_argv);
+
+		printf("%s %s\n", lookup_opcode_name(sDefaultShell), shell_arg);
+		free(shell_arg);
+	}
+#endif
 	dump_cfg_string(sPidFile, o->pid_file);
 	dump_cfg_string(sModuliFile, o->moduli_file);
 	dump_cfg_string(sXAuthLocation, o->xauth_location);

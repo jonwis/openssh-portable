@@ -27,6 +27,7 @@
 #include "includes.h"
 
 #include <unistd.h>
+#include <sys/stat.h>
 #include "xmalloc.h"
 #include "packet.h"
 
@@ -261,11 +262,33 @@ cleanup:
 
 int do_exec_windows(struct ssh *ssh, Session *s, const char *command, int pty) {
 	int pipein[2], pipeout[2], pipeerr[2], ret = -1;
+	int in_chroot = get_in_chroot();
+	struct stat st;
 	char *exec_command = NULL, *posix_cmd_input = NULL, *shell = NULL, *pty_cmd_cp = NULL;;
 	HANDLE job = NULL, process_handle;
 	extern char* shell_command_option;
 	extern char* shell_arguments;
 	extern BOOLEAN arg_escape;
+
+	/* The authenticated user's profile is loaded by __posix_spawn_asuser. */
+	if (w32_set_default_shell(s->pw, options.default_shell) != 0)
+		return -1;
+
+	/* Apply allowed_user's shell checks to the actual post-auth selection. */
+	if (!in_chroot) {
+		if (stat(s->pw->pw_shell, &st) == -1) {
+			error("User %.100s not allowed because shell %.100s does not exist",
+			    s->pw->pw_name, s->pw->pw_shell);
+			return -1;
+		}
+		if (!S_ISREG(st.st_mode) ||
+		    (st.st_mode & (S_IXOTH | S_IXUSR | S_IXGRP)) == 0) {
+			error("User %.100s not allowed because shell %.100s is not executable",
+			    s->pw->pw_name, s->pw->pw_shell);
+			errno = EACCES;
+			return -1;
+		}
+	}
 
 	/* Create three pipes for stdin, stdout and stderr */
 	if (pipe(pipein) == -1 || pipe(pipeout) == -1 || pipe(pipeerr) == -1)
@@ -294,7 +317,6 @@ int do_exec_windows(struct ssh *ssh, Session *s, const char *command, int pty) {
 
 		environment_set = 1;
 	} while (0);
-	int in_chroot = get_in_chroot();
 	if (!in_chroot)
 		chdir(s->pw->pw_dir);
 
